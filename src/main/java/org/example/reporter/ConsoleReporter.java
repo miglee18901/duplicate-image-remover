@@ -1,6 +1,7 @@
 package org.example.reporter;
 
 import org.example.finder.DuplicateFinder.DuplicateSearchResult;
+import org.example.finder.DuplicateVideoFinder.DuplicateVideoSearchResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -55,7 +56,16 @@ public class ConsoleReporter implements ProgressListener {
      * @param movedFilesCount count of files moved successfully to Duplicates directory
      */
     public void reportStatistics(DuplicateSearchResult result, int movedFileCount) {
+        reportStatistics(result, null, movedFileCount);
+    }
+
+    public void reportStatistics(DuplicateSearchResult result,
+                                 DuplicateVideoSearchResult videoResult,
+                                 int movedFileCount) {
         long durationMillis = result.elapsedTimeMillis();
+        if (videoResult != null) {
+            durationMillis += videoResult.elapsedTimeMillis();
+        }
         long minutes = (durationMillis / 1000) / 60;
         long seconds = (durationMillis / 1000) % 60;
         long milliseconds = durationMillis % 1000;
@@ -63,9 +73,13 @@ public class ConsoleReporter implements ProgressListener {
         System.out.println("======================================================================");
         System.out.println("                         EXECUTION STATISTICS");
         System.out.println("======================================================================");
-        System.out.printf(" * Total Files Scanned        : %d\n", result.scannedFileCount());
+        int videoCount = videoResult != null ? videoResult.scannedFileCount() : 0;
+        int videoDuplicates = videoResult != null ? videoResult.duplicateToOriginalMap().size() : 0;
+        System.out.printf(" * Image Files Scanned        : %d\n", result.scannedFileCount());
+        System.out.printf(" * Video Files Scanned        : %d\n", videoCount);
         System.out.printf(" * Resolution Groups Analyzed : %d\n", result.dimensionGroupCount());
-        System.out.printf(" * Duplicate Files Detected   : %d\n", result.duplicateToOriginalMap().size());
+        System.out.printf(" * Duplicate Images Detected  : %d\n", result.duplicateToOriginalMap().size());
+        System.out.printf(" * Duplicate Videos Detected  : %d\n", videoDuplicates);
         System.out.printf(" * Files Safely Relocated     : %d\n", movedFileCount);
         System.out.printf(" * Total Processing Duration  : %d min %d sec %d ms\n",
                 minutes, seconds, milliseconds);

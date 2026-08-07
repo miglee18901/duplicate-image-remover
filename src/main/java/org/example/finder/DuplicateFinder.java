@@ -1,6 +1,9 @@
 package org.example.finder;
 
 import org.example.comparator.ImageComparator;
+import org.example.cache.FingerprintCache;
+import org.example.cache.FingerprintCache.MediaKind;
+import org.example.catalog.SqliteMediaCatalog;
 import org.example.model.ImageDimension;
 import org.example.model.ImageInfo;
 import org.example.reporter.ProgressListener;
@@ -16,6 +19,10 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.*;
 import java.util.stream.Collectors;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 /**
  * Core business orchestrator that finds duplicate images by dimensions and RGB pixel values.
@@ -23,10 +30,17 @@ import java.util.stream.Collectors;
 public class DuplicateFinder {
     private static final Logger logger = LoggerFactory.getLogger(DuplicateFinder.class);
 
-    private final ImageComparator comparator;
+    private final FingerprintCache fingerprintCache;
+    private final int workerCount;
 
     public DuplicateFinder(ImageComparator comparator) {
-        this.comparator = Objects.requireNonNull(comparator);
+        this(comparator, FingerprintCache.disabled(), 1);
+    }
+
+    public DuplicateFinder(ImageComparator comparator, FingerprintCache fingerprintCache, int workerCount) {
+        Objects.requireNonNull(comparator); // Retained for source compatibility.
+        this.fingerprintCache = Objects.requireNonNull(fingerprintCache);
+        this.workerCount = Math.max(1, workerCount);
     }
 
     /**
@@ -78,6 +92,8 @@ public class DuplicateFinder {
         int totalPotentialGroups = potentialGroups.size();
         int groupIndex = 0;
 
+        ExecutorService executor = Executors.newFixedThreadPool(workerCount);
+        try {
         // 3. Process each group to find duplicates
         for (Map.Entry<ImageDimension, List<ImageInfo>> entry : potentialGroups) {
             groupIndex++;
@@ -92,44 +108,99 @@ public class DuplicateFinder {
                 );
             }
 
-            // Sort files alphabetically to ensure "first found" is deterministic
-            imagesWithSameDimensions.sort(Comparator.comparing(
-                    image -> image.getPath().toAbsolutePath().toString().toLowerCase(Locale.ROOT)));
-
-            Map<String, List<ImageInfo>> hashGroups = new LinkedHashMap<>();
-
-            for (ImageInfo currentImage : imagesWithSameDimensions) {
-                try {
-                    String pixelHash = computePixelHash(currentImage.getPath());
-                    currentImage.setPixelHash(pixelHash);
-
-                    boolean isDuplicate = false;
-                    if (hashGroups.containsKey(pixelHash)) {
-                        // Confirm identical pixel values with comparison
-                        for (ImageInfo originalCandidate : hashGroups.get(pixelHash)) {
-                            if (comparator.haveSamePixels(originalCandidate.getPath(), currentImage.getPath())) {
-                                duplicateToOriginalMap.put(currentImage.getPath(), originalCandidate.getPath());
-                                isDuplicate = true;
-                                logger.info("Duplicate found: [{}] -> Duplicate of [{}]", 
-                                        currentImage.getPath().getFileName(),
-                                        originalCandidate.getPath().getFileName());
-                                break;
-                            }
-                        }
-                    }
-
-                    if (!isDuplicate) {
-                        hashGroups.computeIfAbsent(pixelHash, ignored -> new ArrayList<>()).add(currentImage);
-                    }
-                } catch (IOException e) {
-                    logger.warn("Could not read pixel content to calculate hash for: {}", currentImage.getPath(), e);
-                }
-            }
+            processDimensionGroup(imagesWithSameDimensions, duplicateToOriginalMap, executor);
+        }
+        } finally {
+            executor.shutdownNow();
         }
 
         long elapsedTimeMillis = System.currentTimeMillis() - startedAtMillis;
         return new DuplicateSearchResult(
                 scannedFileCount, totalDimensionGroups, duplicateToOriginalMap, elapsedTimeMillis);
+    }
+
+    public DuplicateSearchResult findDuplicates(SqliteMediaCatalog catalog,
+                                                 ProgressListener progressListener) throws IOException {
+        long startedAtMillis = System.currentTimeMillis();
+        int[] current = {0};
+        catalog.forEachImage((path, size) -> {
+            current[0]++;
+            if (progressListener != null) {
+                progressListener.onProgress("Reading dimensions", current[0], catalog.imageCount());
+            }
+            ImageDimension dimension = ImageDimensionReader.readDimension(path);
+            if (dimension != null) {
+                catalog.setImageDimension(path, dimension.width(), dimension.height());
+            }
+        });
+        catalog.flushDimensions();
+
+        List<ImageDimension> dimensions = catalog.duplicateImageDimensions();
+        Map<Path, Path> duplicates = new LinkedHashMap<>();
+        ExecutorService executor = Executors.newFixedThreadPool(workerCount);
+        try {
+            for (int index = 0; index < dimensions.size(); index++) {
+                ImageDimension dimension = dimensions.get(index);
+                List<ImageInfo> group = catalog.imagesWithDimension(dimension);
+                if (progressListener != null) {
+                    progressListener.onProgress(String.format(
+                            "Comparing group %d/%d (Resolution: %s, Elements: %d)",
+                            index + 1, dimensions.size(), dimension, group.size()),
+                            index + 1, dimensions.size());
+                }
+                processDimensionGroup(group, duplicates, executor);
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+        return new DuplicateSearchResult(catalog.imageCount(), dimensions.size(), duplicates,
+                System.currentTimeMillis() - startedAtMillis);
+    }
+
+    private void processDimensionGroup(List<ImageInfo> images,
+                                       Map<Path, Path> duplicates,
+                                       ExecutorService executor) {
+        images.sort(Comparator.comparing(
+                image -> image.getPath().toAbsolutePath().toString().toLowerCase(Locale.ROOT)));
+        Map<String, ImageInfo> originalByHash = new LinkedHashMap<>();
+        int windowSize = workerCount * 4;
+        for (int offset = 0; offset < images.size(); offset += windowSize) {
+            int end = Math.min(offset + windowSize, images.size());
+            Map<ImageInfo, Future<String>> tasks = new LinkedHashMap<>();
+            for (ImageInfo image : images.subList(offset, end)) {
+                tasks.put(image, executor.submit(() -> getOrComputePixelHash(image)));
+            }
+            for (ImageInfo image : images.subList(offset, end)) {
+                try {
+                    String hash = tasks.get(image).get();
+                    image.setPixelHash(hash);
+                    ImageInfo original = originalByHash.putIfAbsent(hash, image);
+                    if (original != null) {
+                        duplicates.put(image.getPath(), original.getPath());
+                        logger.info("Duplicate found: [{}] -> Duplicate of [{}]",
+                                image.getPath().getFileName(), original.getPath().getFileName());
+                    }
+                } catch (InterruptedException | ExecutionException e) {
+                    if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+                    logger.warn("Could not calculate pixel hash for: {}", image.getPath(), e);
+                }
+            }
+        }
+    }
+
+    private String getOrComputePixelHash(ImageInfo imageInfo) throws IOException {
+        Path path = imageInfo.getPath();
+        long modifiedMillis = java.nio.file.Files.getLastModifiedTime(path).toMillis();
+        Optional<String> cached = fingerprintCache.get(path, imageInfo.getFileSize(), modifiedMillis,
+                MediaKind.IMAGE_RGB, imageInfo.getWidth(), imageInfo.getHeight());
+        if (cached.isPresent()) {
+            return cached.get();
+        }
+
+        String hash = computePixelHash(path);
+        fingerprintCache.put(path, imageInfo.getFileSize(), modifiedMillis,
+                MediaKind.IMAGE_RGB, imageInfo.getWidth(), imageInfo.getHeight(), hash);
+        return hash;
     }
 
     /**
@@ -143,22 +214,22 @@ public class DuplicateFinder {
 
         int width = image.getWidth();
         int height = image.getHeight();
-        int[] pixels = new int[width * height];
-        image.getRGB(0, 0, width, height, pixels, 0, width);
-
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            
-            // Allocate a buffer representing 3 bytes per pixel (R, G, B)
-            byte[] rgbBuffer = new byte[width * height * 3];
-            int bufferIndex = 0;
-            for (int pixel : pixels) {
-                rgbBuffer[bufferIndex++] = (byte) ((pixel >> 16) & 0xFF); // Red
-                rgbBuffer[bufferIndex++] = (byte) ((pixel >> 8) & 0xFF);  // Green
-                rgbBuffer[bufferIndex++] = (byte) (pixel & 0xFF);         // Blue
+
+            // Hash one row at a time. Memory is O(width), not O(width * height).
+            int[] pixelRow = new int[width];
+            byte[] rgbRow = new byte[width * 3];
+            for (int y = 0; y < height; y++) {
+                image.getRGB(0, y, width, 1, pixelRow, 0, width);
+                int bufferIndex = 0;
+                for (int pixel : pixelRow) {
+                    rgbRow[bufferIndex++] = (byte) ((pixel >> 16) & 0xFF);
+                    rgbRow[bufferIndex++] = (byte) ((pixel >> 8) & 0xFF);
+                    rgbRow[bufferIndex++] = (byte) (pixel & 0xFF);
+                }
+                digest.update(rgbRow);
             }
-            
-            digest.update(rgbBuffer);
             byte[] encodedHash = digest.digest();
 
             // Convert to hex string

@@ -19,6 +19,9 @@ public class AppConfig {
 
     private String sourceDirectory = "";
     private String duplicateDirectory = "";
+    private String fingerprintCachePath = "etc/fingerprint-cache.db";
+    private int imageWorkers = Math.min(4, Runtime.getRuntime().availableProcessors());
+    private int videoWorkers = Math.min(2, Runtime.getRuntime().availableProcessors());
 
     /**
      * Loads settings from the default location (etc/config.properties).
@@ -46,6 +49,10 @@ public class AppConfig {
             properties.load(input);
             this.sourceDirectory = properties.getProperty("input.dir", "").trim();
             this.duplicateDirectory = properties.getProperty("duplicate.dir", "").trim();
+            this.fingerprintCachePath = properties.getProperty(
+                    "fingerprint.cache.path", fingerprintCachePath).trim();
+            this.imageWorkers = positiveInt(properties, "image.workers", imageWorkers);
+            this.videoWorkers = positiveInt(properties, "video.workers", videoWorkers);
             logger.info("Configuration successfully loaded from: {}", configPath.toAbsolutePath().normalize());
         }
     }
@@ -64,5 +71,30 @@ public class AppConfig {
 
     public void setDuplicateDirectory(String duplicateDirectory) {
         this.duplicateDirectory = duplicateDirectory;
+    }
+
+    public String getFingerprintCachePath() {
+        return fingerprintCachePath;
+    }
+
+    public int getImageWorkers() {
+        return imageWorkers;
+    }
+
+    public int getVideoWorkers() {
+        return videoWorkers;
+    }
+
+    private int positiveInt(Properties properties, String key, int defaultValue) {
+        String value = properties.getProperty(key);
+        if (value == null || value.isBlank()) {
+            return defaultValue;
+        }
+        try {
+            return Math.max(1, Integer.parseInt(value.trim()));
+        } catch (NumberFormatException e) {
+            logger.warn("Invalid integer for {}: {}. Using {}.", key, value, defaultValue);
+            return defaultValue;
+        }
     }
 }

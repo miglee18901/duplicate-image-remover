@@ -1,9 +1,14 @@
 package org.example;
 
+import org.example.cache.FingerprintCache;
+import org.example.cache.SqliteFingerprintCache;
+import org.example.catalog.SqliteMediaCatalog;
 import org.example.comparator.ImageComparator;
 import org.example.config.AppConfig;
 import org.example.finder.DuplicateFinder;
 import org.example.finder.DuplicateFinder.DuplicateSearchResult;
+import org.example.finder.DuplicateVideoFinder;
+import org.example.finder.DuplicateVideoFinder.DuplicateVideoSearchResult;
 import org.example.reporter.ConsoleReporter;
 import org.example.scanner.ImageScanner;
 import org.example.service.DuplicateImageMover;
@@ -14,6 +19,8 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * Main entry point for the Duplicate Image Remover tool.
@@ -81,39 +88,63 @@ public class Main {
         }
 
         try {
+            FingerprintCache fingerprintCache = createFingerprintCache(config);
+            try (fingerprintCache) {
             ImageScanner scanner = new ImageScanner();
             ImageComparator comparator = new ImageComparator();
-            DuplicateFinder finder = new DuplicateFinder(comparator);
+            DuplicateFinder finder = new DuplicateFinder(
+                    comparator, fingerprintCache, config.getImageWorkers());
+            DuplicateVideoFinder videoFinder = new DuplicateVideoFinder(
+                    fingerprintCache, config.getVideoWorkers());
             DuplicateImageMover duplicateImageMover =
                     new DuplicateImageMover(sourceDirectory, duplicateDirectory);
             ConsoleReporter reporter = new ConsoleReporter();
 
             // 1. Scan directory
             logger.info("Scanning for images inside: {}", sourceDirectory.toAbsolutePath());
-            List<Path> candidateFiles = scanner.scan(sourceDirectory, duplicateDirectory);
-            System.out.println("Found " + candidateFiles.size() + " candidate files matching image formats.");
-
-            if (candidateFiles.isEmpty()) {
-                System.out.println("No matching image files found to process. Application closing.");
-                System.exit(0);
+            DuplicateSearchResult searchResult;
+            DuplicateVideoSearchResult videoSearchResult;
+            SqliteMediaCatalog mediaCatalog = createMediaCatalog(config);
+            try (mediaCatalog) {
+                if (mediaCatalog != null) {
+                    ImageScanner.MediaScanCounts counts = scanner.scanMedia(
+                            sourceDirectory, duplicateDirectory, mediaCatalog);
+                    System.out.printf("Found %d images and %d videos matching supported formats.%n",
+                            counts.images(), counts.videos());
+                    logger.info("Analyzing images for dimensions and pixel contents duplicates...");
+                    searchResult = finder.findDuplicates(mediaCatalog, reporter);
+                    logger.info("Analyzing videos for byte-identical duplicates...");
+                    videoSearchResult = videoFinder.findDuplicates(mediaCatalog, reporter);
+                } else {
+                    ImageScanner.MediaScanResult mediaFiles = scanner.scanMedia(
+                            sourceDirectory, duplicateDirectory);
+                    List<Path> candidateFiles = mediaFiles.images();
+                    List<Path> candidateVideos = mediaFiles.videos();
+                    System.out.printf("Found %d images and %d videos matching supported formats.%n",
+                            candidateFiles.size(), candidateVideos.size());
+                    logger.info("Analyzing images for dimensions and pixel contents duplicates...");
+                    searchResult = finder.findDuplicates(candidateFiles, reporter);
+                    logger.info("Analyzing videos for byte-identical duplicates...");
+                    videoSearchResult = videoFinder.findDuplicates(candidateVideos, reporter);
+                }
             }
 
-            // 2. Identify duplicates
-            logger.info("Analyzing images for dimensions and pixel contents duplicates...");
-            DuplicateSearchResult searchResult = finder.findDuplicates(candidateFiles, reporter);
+            Map<Path, Path> allDuplicates = new LinkedHashMap<>();
+            allDuplicates.putAll(searchResult.duplicateToOriginalMap());
+            allDuplicates.putAll(videoSearchResult.duplicateToOriginalMap());
 
             // 3. Report duplicate pairs discovered
-            reporter.reportDuplicatePairs(searchResult.duplicateToOriginalMap());
+            reporter.reportDuplicatePairs(allDuplicates);
 
             // 4. Move duplicates to processing directory
             int movedFileCount = 0;
-            if (!searchResult.duplicateToOriginalMap().isEmpty()) {
-                logger.info("Moving duplicate images to safety directory: {}",
+            if (!allDuplicates.isEmpty()) {
+                logger.info("Moving duplicate media to safety directory: {}",
                         duplicateDirectory.toAbsolutePath());
-                int duplicateFileCount = searchResult.duplicateToOriginalMap().size();
+                int duplicateFileCount = allDuplicates.size();
                 int processedDuplicateCount = 0;
 
-                for (Path duplicatePath : searchResult.duplicateToOriginalMap().keySet()) {
+                for (Path duplicatePath : allDuplicates.keySet()) {
                     processedDuplicateCount++;
                     reporter.onProgress(
                             "Moving duplicates", processedDuplicateCount, duplicateFileCount);
@@ -128,12 +159,37 @@ public class Main {
             }
 
             // 5. Final Statistics Reporting
-            reporter.reportStatistics(searchResult, movedFileCount);
+            reporter.reportStatistics(searchResult, videoSearchResult, movedFileCount);
+            }
 
         } catch (Exception e) {
             logger.error("Critical execution failure occurred: {}", e.getMessage(), e);
             System.err.println("Execution failed: " + e.getMessage());
             System.exit(1);
+        }
+    }
+
+    private static FingerprintCache createFingerprintCache(AppConfig config) {
+        try {
+            FingerprintCache cache = new SqliteFingerprintCache(
+                    Path.of(config.getFingerprintCachePath()));
+            logger.info("Fingerprint cache enabled: {}", config.getFingerprintCachePath());
+            return cache;
+        } catch (Exception e) {
+            logger.warn("Fingerprint cache unavailable; continuing without cache: {}", e.getMessage());
+            return FingerprintCache.disabled();
+        }
+    }
+
+    private static SqliteMediaCatalog createMediaCatalog(AppConfig config) {
+        try {
+            SqliteMediaCatalog catalog = new SqliteMediaCatalog(
+                    Path.of(config.getFingerprintCachePath()));
+            logger.info("Disk-backed media grouping enabled");
+            return catalog;
+        } catch (Exception e) {
+            logger.warn("Disk-backed grouping unavailable; using in-memory grouping: {}", e.getMessage());
+            return null;
         }
     }
 

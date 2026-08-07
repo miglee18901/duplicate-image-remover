@@ -1,8 +1,12 @@
 package org.example;
 
+import org.example.cache.FingerprintCache.MediaKind;
+import org.example.cache.SqliteFingerprintCache;
+import org.example.catalog.SqliteMediaCatalog;
 import org.example.comparator.ImageComparator;
 import org.example.finder.DuplicateFinder;
 import org.example.finder.DuplicateFinder.DuplicateSearchResult;
+import org.example.finder.DuplicateVideoFinder;
 import org.example.scanner.ImageScanner;
 import org.example.service.DuplicateImageMover;
 import org.junit.jupiter.api.AfterEach;
@@ -19,6 +23,7 @@ import java.nio.file.Path;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -140,6 +145,67 @@ class DuplicateImageRemoverTest {
         assertEquals(expectedRelocatedNewImg2.toAbsolutePath().normalize(), relocatedNewImg2.toAbsolutePath().normalize());
         assertTrue(Files.exists(expectedRelocatedNewImg2));
         assertFalse(Files.exists(newImg2));
+    }
+
+    @Test
+    void findsByteIdenticalVideosWithoutTreatingSameSizeAsDuplicate() throws IOException {
+        byte[] videoContent = new byte[2 * 1024 * 1024];
+        new java.util.Random(42).nextBytes(videoContent);
+        Path original = inputDir.resolve("a.mp4");
+        Path duplicate = inputDir.resolve("b.mkv");
+        Path different = inputDir.resolve("c.mov");
+        Files.write(original, videoContent);
+        Files.write(duplicate, videoContent);
+        byte[] differentContent = videoContent.clone();
+        differentContent[differentContent.length - 1] ^= 1;
+        Files.write(different, differentContent);
+
+        ImageScanner scanner = new ImageScanner();
+        ImageScanner.MediaScanResult media = scanner.scanMedia(inputDir, duplicateDir);
+        assertEquals(0, media.images().size());
+        assertEquals(3, media.videos().size());
+
+        DuplicateVideoFinder finder = new DuplicateVideoFinder();
+        var result = finder.findDuplicates(media.videos(), (message, current, total) -> {});
+
+        assertEquals(1, result.duplicateToOriginalMap().size());
+        assertEquals(original, result.duplicateToOriginalMap().get(duplicate));
+        assertFalse(result.duplicateToOriginalMap().containsKey(different));
+
+        DuplicateImageMover mover = new DuplicateImageMover(inputDir, duplicateDir);
+        Path moved = mover.move(duplicate);
+        assertEquals(duplicateDir.resolve("b.mkv").toAbsolutePath().normalize(),
+                moved.toAbsolutePath().normalize());
+    }
+
+    @Test
+    void sqliteCacheInvalidatesChangedFiles() throws Exception {
+        Path database = tempDir.resolve("fingerprints.db");
+        Path file = tempDir.resolve("cached.mp4");
+        Files.writeString(file, "first");
+        long size = Files.size(file);
+        long modified = Files.getLastModifiedTime(file).toMillis();
+
+        try (SqliteFingerprintCache cache = new SqliteFingerprintCache(database)) {
+            cache.put(file, size, modified, MediaKind.VIDEO_BYTES, 0, 0, "hash-1");
+            assertEquals(Optional.of("hash-1"),
+                    cache.get(file, size, modified, MediaKind.VIDEO_BYTES, 0, 0));
+            assertTrue(cache.get(file, size + 1, modified,
+                    MediaKind.VIDEO_BYTES, 0, 0).isEmpty());
+        }
+    }
+
+    @Test
+    void sqliteCatalogGroupsMediaOnDisk() throws Exception {
+        Path database = tempDir.resolve("catalog.db");
+        try (SqliteMediaCatalog catalog = new SqliteMediaCatalog(database)) {
+            catalog.add(tempDir.resolve("a.mp4"), SqliteMediaCatalog.MediaType.VIDEO, 100, 1);
+            catalog.add(tempDir.resolve("b.mp4"), SqliteMediaCatalog.MediaType.VIDEO, 100, 1);
+            catalog.add(tempDir.resolve("c.mp4"), SqliteMediaCatalog.MediaType.VIDEO, 200, 1);
+            catalog.finishScan();
+            assertEquals(List.of(100L), catalog.duplicateVideoSizes());
+            assertEquals(2, catalog.videosWithSize(100).size());
+        }
     }
 
     private Path createColoredImage(Path parent, String name, int w, int h, Color color) throws IOException {

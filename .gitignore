@@ -10,6 +10,9 @@ target/
 *.swp
 *.swo
 *.bak
+*.db
+*.db-shm
+*.db-wal
 
 ### Local environment and secrets ###
 .env
